@@ -78,11 +78,15 @@ mod vita {
     }
 
     #[repr(C)]
+    // Native 32-bit ABI used by the internal AVCDEC library.
     struct SceVideodecCtrl {
-        reserved: [u8; 24],
-        vaddr: SceUIntVAddr,
-        size: u32,
+        mem_buf: SceAvcdecBuf,
+        mem_uid: SceUID,
+        va_context: SceUIntVAddr,
+        context_size: u32,
     }
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(size_of::<SceVideodecCtrl>() == 20);
 
     struct CodecEngineMemory {
         _block: CdramBlock,
@@ -92,14 +96,15 @@ mod vita {
 
     impl CodecEngineMemory {
         unsafe fn allocate(size: u32) -> Result<Self> {
-            let block = CdramBlock::allocate_with_alignments(
-                "opennow_avcdec_codec",
-                size,
-                CODEC_MEMORY_ALIGNMENT,
-                CODEC_MEMORY_ALIGNMENT,
-            )?;
+            if size == 0 || size > 64 * 1024 * 1024 {
+                bail!("invalid internal codec memory size: {size}");
+            }
+            let block = CdramBlock::allocate_phycont("opennow_avcdec_codec", size)?;
+            if (block.ptr as usize) % CODEC_MEMORY_ALIGNMENT as usize != 0 {
+                bail!("codec PHYCONT base is not 1 MiB aligned");
+            }
             let block_size = block.capacity();
-            let vaddr_size = size.div_ceil(CODEC_VADDR_ALIGNMENT) * CODEC_VADDR_ALIGNMENT;
+            let vaddr_size = size;
             let unmap_uid = unsafe { sceCodecEngineOpenUnmapMemBlock(block.ptr.cast(), block_size) };
             if unmap_uid <= 0 {
                 bail!("sceCodecEngineOpenUnmapMemBlock failed: {unmap_uid:#x}");
@@ -220,12 +225,9 @@ mod vita {
 
             release_reserved_decoder_cdram();
             let codec_memory = unsafe { CodecEngineMemory::allocate(codec_size)? };
-            let vaddr_size = codec_size.div_ceil(CODEC_VADDR_ALIGNMENT) * CODEC_VADDR_ALIGNMENT;
-            let mut control = SceVideodecCtrl {
-                reserved: [0; 24],
-                vaddr: codec_memory.vaddr,
-                size: vaddr_size,
-            };
+            let mut control: SceVideodecCtrl = unsafe { std::mem::zeroed() };
+            control.va_context = codec_memory.vaddr;
+            control.context_size = codec_size;
 
             let ret = unsafe {
                 sceVideodecInitLibraryWithUnmapMemInternal(
@@ -366,17 +368,28 @@ mod vita {
                     );
                 }
                 release_reserved_decoder_cdram();
-                let frame_memory = CdramBlock::allocate_with_alignments(
-                    "opennow_hw_video_frame",
-                    decoder_info.frameMemSize,
-                    CODEC_MEMORY_ALIGNMENT,
-                    256 * 1024,
-                )?;
+                if decoder_info.frameMemSize == 0 || decoder_info.frameMemSize > 64 * 1024 * 1024 {
+                    bail!("invalid AVCDEC frame memory size: {}", decoder_info.frameMemSize);
+                }
+                let frame_memory = if uses_internal {
+                    CdramBlock::allocate_phycont("opennow_hw_video_frame", decoder_info.frameMemSize)?
+                } else {
+                    CdramBlock::allocate_with_alignments(
+                        "opennow_hw_video_frame",
+                        decoder_info.frameMemSize,
+                        CODEC_MEMORY_ALIGNMENT,
+                        256 * 1024,
+                    )?
+                };
                 let mut decoder_control = SceAvcdecCtrl {
                     handle: 0,
                     frameBuf: SceAvcdecBuf {
                         pBuf: frame_memory.ptr.cast(),
-                        size: decoder_info.frameMemSize,
+                        size: if uses_internal {
+                            frame_memory.capacity()
+                        } else {
+                            decoder_info.frameMemSize
+                        },
                     },
                 };
                 let ret = if uses_internal {
@@ -482,12 +495,12 @@ mod vita {
                 VideoPixelFormat::Iyuv => (
                     SCE_AVCDEC_PIXELFORMAT_YUV420_RASTER as u32,
                     direct_target.pitch,
-                    self.width.saturating_mul(self.height) * 3 / 2,
+                    direct_target.pitch.saturating_mul(self.height).saturating_mul(3) / 2,
                 ),
                 VideoPixelFormat::Nv12 => (
                     SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER as u32,
                     direct_target.pitch,
-                    self.width.saturating_mul(self.height) * 3 / 2,
+                    direct_target.pitch.saturating_mul(self.height).saturating_mul(3) / 2,
                 ),
                 VideoPixelFormat::Rgba8888 => (
                     SCE_AVCDEC_PIXELFORMAT_RGBA8888 as u32,
@@ -541,7 +554,7 @@ mod vita {
                             [output_ptr.cast(), std::ptr::null_mut()]
                         }
                         VideoPixelFormat::Iyuv | VideoPixelFormat::Nv12 => [output_ptr.cast(), unsafe {
-                            output_ptr.add((self.width * self.height) as usize).cast()
+                            output_ptr.add((output_pitch * self.height) as usize).cast()
                         }],
                     },
                 },
@@ -564,10 +577,14 @@ mod vita {
                     numOfElm: 1,
                     pPicture: &mut picture_ptr,
                 };
+                picture.info.pts.upper = u32::MAX;
+                picture.info.pts.lower = u32::MAX;
+                let mut work: SceAvcdecPicture = std::mem::zeroed();
+                let mut work_ptr = &mut work as *mut SceAvcdecPicture;
                 let mut work_picture = SceAvcdecArrayPicture {
                     numOfOutput: 0,
                     numOfElm: 0,
-                    pPicture: std::ptr::null_mut(),
+                    pPicture: &mut work_ptr,
                 };
 
                 let ret = sceAvcdecDecodeGetPictureWithWorkPictureInternal(
@@ -579,12 +596,23 @@ mod vita {
                 if ret < 0 {
                     bail!("sceAvcdecDecodeGetPictureWithWorkPictureInternal failed: {ret:#x}");
                 }
+                if work_picture.numOfOutput != 0 {
+                    bail!("unexpected internal work-picture output");
+                }
                 if array_picture.numOfOutput == 0 {
                     return Ok(None);
                 }
-
+                if array_picture.numOfOutput != 1 || picture_ptr != &mut picture as *mut SceAvcdecPicture {
+                    bail!("invalid internal picture count or pointer");
+                }
+                if picture.frame.framePitch != output_pitch || picture.frame.pixelType != pixel_type {
+                    bail!("unexpected internal picture layout");
+                }
                 let returned_pts =
                     ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
+                if returned_pts == 0 || returned_pts == u64::MAX {
+                    bail!("invalid internal picture PTS");
+                }
                 Ok(Some(returned_pts))
             }
         }

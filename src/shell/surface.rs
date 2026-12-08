@@ -167,6 +167,16 @@ impl VitaSurface {
                 );
             }
             format = VideoPixelFormat::Nv12;
+            let mut textures = textures;
+            // Initialize the luma and chroma planes before registering their addresses.
+            let luma = (width * height) as usize;
+            let mut neutral = vec![128u8; luma * 3 / 2];
+            neutral[..luma].fill(16);
+            for texture in &mut textures {
+                texture.update(None, &neutral, width as usize)
+                    .map_err(anyhow::Error::msg)
+                    .context("initialize NV12 texture")?;
+            }
             textures
         } else if force_iyuv {
             format = VideoPixelFormat::Iyuv;
@@ -219,7 +229,9 @@ impl VitaSurface {
         let mut targets = record_targets(&mut textures)?;
         if !force_iyuv
             && matches!(format, VideoPixelFormat::Iyuv | VideoPixelFormat::Nv12)
-            && targets.iter().any(|target| target.pitch != width)
+            && targets.iter().any(|target| {
+                target.pitch != width || target.capacity < width.saturating_mul(height).saturating_mul(3) / 2
+            })
         {
             eprintln!(
                 "{format:?} texture pitch {} != width {width}; using BGR565",
@@ -244,7 +256,13 @@ impl VitaSurface {
         if let Some(output) = self.direct_video_output.take() {
             output.clear_targets();
         }
-        self.video_textures = None;
+        // clear_targets() takes the same mutex held by the in-flight decoder guard.
+        // SDL's unsafe_textures feature requires explicit destruction while the canvas survives.
+        if let Some(textures) = self.video_textures.take() {
+            for texture in textures {
+                unsafe { texture.destroy(); }
+            }
+        }
         self.displayed_video_texture = None;
         self.video_width = 0;
         self.video_height = 0;
