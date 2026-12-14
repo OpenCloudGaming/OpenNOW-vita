@@ -11,6 +11,14 @@ use tokio::sync::Semaphore;
 /// Maximum simultaneous cover downloads.
 const MAX_CONCURRENT_COVER_DOWNLOADS: usize = 8;
 
+/// Software JPEG decodes allowed at once: more than this starves the UI thread on the Vita's
+/// three cores while the selection moves through the list (vitaForge uses the same cap).
+const MAX_CONCURRENT_COVER_DECODES: usize = 2;
+
+/// The selected title must stay put this long before its full cover loads, so scrolling past
+/// rows does not queue a decode for each one (vitaForge's scroll-settle delay).
+const COVER_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
 /// How many decoded covers stay resident. At the 256px decode cap a cover is roughly 200 KB, so
 /// this budget is a few MB - cheap next to re-downloading one over the Vita's wifi.
 pub const MAX_CACHED_COVERS: usize = 24;
@@ -45,7 +53,11 @@ impl TitleImage {
     }
 
     /// Lazily uploads the RGBA to the egui context.
-    pub fn texture(&self, ctx: &egui::Context, key: impl FnOnce() -> String) -> &egui::TextureHandle {
+    pub fn texture(
+        &self,
+        ctx: &egui::Context,
+        key: impl FnOnce() -> String,
+    ) -> &egui::TextureHandle {
         self.texture.get_or_init(|| {
             ctx.load_texture(
                 key(),
@@ -90,13 +102,10 @@ impl CoverCache {
         let is_ready = matches!(state, CoverState::Ready(_));
         self.next_generation += 1;
         let generation = self.next_generation;
-        if let Some(previous) = self.entries.insert(
-            app_id,
-            CoverEntry {
-                state,
-                generation,
-            },
-        ) {
+        if let Some(previous) = self
+            .entries
+            .insert(app_id, CoverEntry { state, generation })
+        {
             if matches!(previous.state, CoverState::Ready(_)) {
                 self.ready_count -= 1;
             }
@@ -148,6 +157,9 @@ pub struct CoverStore {
     /// the size - see [`CoverSize`].
     icons: Arc<Mutex<CoverCache>>,
     download_permits: Arc<Semaphore>,
+    decode_permits: Arc<Semaphore>,
+    /// Last full cover asked for and when it was first asked for, for [`COVER_SETTLE_DELAY`].
+    wanted_cover: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 /// Which decode size a request wants.
@@ -197,6 +209,8 @@ impl CoverStore {
             inner: Arc::new(Mutex::new(CoverCache::default())),
             icons: Arc::new(Mutex::new(CoverCache::default())),
             download_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_DOWNLOADS)),
+            decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_DECODES)),
+            wanted_cover: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -243,10 +257,14 @@ impl CoverStore {
                 Some(CoverState::Failed { at }) if at.elapsed() < COVER_RETRY_AFTER => return,
                 Some(CoverState::Failed { .. }) | None => {}
             }
+            if size == CoverSize::Cover && !self.cover_settled(ctx, &app_id) {
+                return;
+            }
             inner.insert(app_id.clone(), CoverState::Loading);
         }
 
         let permits = self.download_permits.clone();
+        let decode_permits = self.decode_permits.clone();
         let http_client = http_client.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
@@ -264,7 +282,7 @@ impl CoverStore {
             };
 
             let outcome =
-                fetch_and_decode(&http_client, &app_id, &url, size.max_dimension()).await;
+                fetch_and_decode(&http_client, &decode_permits, &app_id, &url, size).await;
             let mut inner = match cache.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -282,6 +300,29 @@ impl CoverStore {
                 }
             }
         });
+    }
+
+    /// True once `app_id` has been the wanted cover for [`COVER_SETTLE_DELAY`]; until then it
+    /// schedules a repaint so the request is retried when the delay is up.
+    fn cover_settled(&self, ctx: &egui::Context, app_id: &str) -> bool {
+        let mut wanted = match self.wanted_cover.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let since = match wanted.as_ref() {
+            Some((id, since)) if id == app_id => *since,
+            _ => {
+                *wanted = Some((app_id.to_owned(), Instant::now()));
+                ctx.request_repaint_after(COVER_SETTLE_DELAY);
+                return false;
+            }
+        };
+        let waited = since.elapsed();
+        if waited < COVER_SETTLE_DELAY {
+            ctx.request_repaint_after(COVER_SETTLE_DELAY - waited);
+            return false;
+        }
+        true
     }
 
     /// Drops decoded covers that are no longer worth keeping resident, retaining at most
@@ -354,26 +395,45 @@ pub enum CoverSnapshot {
 
 async fn fetch_and_decode(
     client: &Client,
+    decode_permits: &Semaphore,
     app_id: &str,
     url: &str,
-    max_dim: u32,
+    size: CoverSize,
 ) -> Result<TitleImage> {
-    if let Some(path) = disk_cache_path(app_id) {
-        let cached = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || std::fs::read(&path).ok()
+    let max_dim = size.max_dimension();
+    // Row thumbnails keep an already-shrunk RGBA copy: reading 25 KB beats decoding a 256px
+    // JPEG and resizing it for every row on every launch (vitaForge's scaled cache).
+    let scaled_path = (size == CoverSize::Icon)
+        .then(|| scaled_cache_path(app_id, max_dim))
+        .flatten();
+    if let Some(path) = scaled_path.clone() {
+        let cached = tokio::task::spawn_blocking(move || {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| decode_scaled(&bytes))
         })
         .await
         .unwrap_or(None);
+        if let Some(image) = cached {
+            return Ok(image);
+        }
+    }
 
-        if let Some(bytes) = cached {
-            match tokio::task::spawn_blocking(move || decode_rgba(&bytes, max_dim)).await {
-                Ok(Ok(image)) => return Ok(image),
-                // A truncated or corrupt file should cost one re-download, not a permanent
-                // failure, so fall through to the network and let the write below replace it.
-                Ok(Err(error)) => eprintln!("Discarding unreadable cached cover {app_id}: {error}"),
-                Err(error) => eprintln!("Cached cover decode task panicked: {error}"),
+    let mut cached = None;
+    if let Some(path) = disk_cache_path(app_id) {
+        cached = tokio::task::spawn_blocking(move || std::fs::read(&path).ok())
+            .await
+            .unwrap_or(None);
+    }
+    if let Some(cached) = cached {
+        match decode_limited(decode_permits, cached, max_dim).await {
+            Ok(image) => {
+                store_scaled(scaled_path, &image);
+                return Ok(image);
             }
+            // A truncated or corrupt file should cost one re-download, not a permanent
+            // failure, so fall through to the network and let the write below replace it.
+            Err(error) => eprintln!("Discarding unreadable cached cover {app_id}: {error:#}"),
         }
     }
 
@@ -402,9 +462,82 @@ async fn fetch_and_decode(
         });
     }
 
+    let image = decode_limited(decode_permits, bytes.to_vec(), max_dim).await?;
+    store_scaled(scaled_path, &image);
+    Ok(image)
+}
+
+async fn decode_limited(permits: &Semaphore, bytes: Vec<u8>, max_dim: u32) -> Result<TitleImage> {
+    let _permit = permits
+        .acquire()
+        .await
+        .context("cover decode semaphore closed")?;
     tokio::task::spawn_blocking(move || decode_rgba(&bytes, max_dim))
         .await
         .context("cover decode task panicked")?
+}
+
+const SCALED_MAGIC: &[u8; 4] = b"OVR1";
+
+/// `OVR1` + width + height (u32 LE) + RGBA.
+fn encode_scaled(image: &TitleImage) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + image.rgba.len());
+    out.extend_from_slice(SCALED_MAGIC);
+    out.extend_from_slice(&image.width.to_le_bytes());
+    out.extend_from_slice(&image.height.to_le_bytes());
+    out.extend_from_slice(&image.rgba);
+    out
+}
+
+fn decode_scaled(bytes: &[u8]) -> Option<TitleImage> {
+    if bytes.get(..4)? != SCALED_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    let height = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+    let body = &bytes[12..];
+    if width == 0 || height == 0 || body.len() != (width * height * 4) as usize {
+        return None;
+    }
+    Some(TitleImage::new(body.to_vec(), width, height))
+}
+
+/// Writes the shrunk copy in the background, temp file then rename so a reader never sees half.
+fn store_scaled(path: Option<std::path::PathBuf>, image: &TitleImage) {
+    let Some(path) = path else { return };
+    let bytes = encode_scaled(image);
+    tokio::task::spawn_blocking(move || {
+        let tmp = path.with_extension("tmp");
+        if std::fs::create_dir_all(COVER_DISK_CACHE_DIR)
+            .and_then(|()| std::fs::write(&tmp, &bytes))
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    });
+}
+
+fn scaled_cache_path(app_id: &str, max_dim: u32) -> Option<std::path::PathBuf> {
+    disk_cache_path(app_id).map(|path| path.with_extension(format!("{max_dim}.rgba")))
+}
+
+#[cfg(test)]
+mod scaled_tests {
+    use super::*;
+
+    #[test]
+    fn scaled_round_trip_and_rejects_bad_sizes() {
+        let image = TitleImage::new(vec![1, 2, 3, 4, 5, 6, 7, 8], 2, 1);
+        let bytes = encode_scaled(&image);
+        let back = decode_scaled(&bytes).expect("round trip");
+        assert_eq!(
+            (back.width, back.height, back.rgba),
+            (2, 1, image.rgba.clone())
+        );
+        assert!(decode_scaled(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode_scaled(b"JUNKxxxxxxxx").is_none());
+    }
 }
 
 /// On-disk path for a title's cover bytes, or `None` if `app_id` has no filename-safe form.

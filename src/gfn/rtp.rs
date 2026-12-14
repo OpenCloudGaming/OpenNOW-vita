@@ -669,12 +669,85 @@ fn inspect_h264_access_unit(data: &[u8]) -> AccessUnitInfo {
     info
 }
 
+/// Loss-driven bitrate ceiling, fed once per second; returns a new kbps when the REMB should change.
+pub(crate) struct AdaptiveBitrate {
+    ceiling_kbps: u32,
+    current_kbps: u32,
+    bad_secs: u32,
+    clean_secs: u32,
+}
+
+impl AdaptiveBitrate {
+    const FLOOR_KBPS: u32 = 3_000;
+    const STEP_UP_KBPS: u32 = 500;
+
+    pub(crate) fn new(ceiling_kbps: u32) -> Self {
+        Self { ceiling_kbps, current_kbps: ceiling_kbps, bad_secs: 0, clean_secs: 0 }
+    }
+
+    /// The user changed the limit by hand: start over from it.
+    pub(crate) fn set_ceiling(&mut self, kbps: u32) {
+        *self = Self::new(kbps);
+    }
+
+    pub(crate) fn tick(&mut self, loss_pct: f32) -> Option<u32> {
+        if loss_pct > 3.0 {
+            self.clean_secs = 0;
+            self.bad_secs += 1;
+            // two bad seconds in a row, so one burst does not halve quality
+            if self.bad_secs >= 2 {
+                self.bad_secs = 0;
+                let next = (self.current_kbps * 4 / 5).max(Self::FLOOR_KBPS.min(self.ceiling_kbps));
+                return self.apply(next);
+            }
+        } else {
+            self.bad_secs = 0;
+            if loss_pct < 0.5 {
+                self.clean_secs += 1;
+                if self.clean_secs >= 5 {
+                    self.clean_secs = 0;
+                    return self.apply((self.current_kbps + Self::STEP_UP_KBPS).min(self.ceiling_kbps));
+                }
+            }
+        }
+        None
+    }
+
+    fn apply(&mut self, next: u32) -> Option<u32> {
+        (next != self.current_kbps).then(|| {
+            self.current_kbps = next;
+            next
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn adaptive_bitrate_backs_off_and_recovers() {
+        let mut abr = AdaptiveBitrate::new(10_000);
+        assert_eq!(abr.tick(0.0), None);
+        assert_eq!(abr.tick(8.0), None); // single bad second ignored
+        assert_eq!(abr.tick(8.0), Some(8_000));
+        for _ in 0..20 {
+            abr.tick(50.0);
+        }
+        assert_eq!(abr.current_kbps, 3_000); // floor
+        for _ in 0..4 {
+            assert_eq!(abr.tick(0.0), None);
+        }
+        assert_eq!(abr.tick(0.0), Some(3_500));
+        for _ in 0..200 {
+            abr.tick(0.0);
+        }
+        assert_eq!(abr.current_kbps, 10_000); // never above the user's ceiling
+        assert_eq!(abr.tick(0.0), None);
+    }
 
     struct FakeSink {
         submitted: RefCell<Vec<Vec<u8>>>,

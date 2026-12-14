@@ -83,7 +83,10 @@ pub async fn start_device_login(client: &Client) -> Result<DeviceCodeChallenge> 
     start_device_login_with_provider(client, crate::gfn::providers::GfnProvider::default()).await
 }
 
-pub async fn start_device_login_with_idp(client: &Client, idp_id: &str) -> Result<DeviceCodeChallenge> {
+pub async fn start_device_login_with_idp(
+    client: &Client,
+    idp_id: &str,
+) -> Result<DeviceCodeChallenge> {
     let provider = crate::gfn::providers::GfnProvider {
         idp_id: idp_id.to_owned(),
         ..Default::default()
@@ -95,35 +98,48 @@ pub async fn start_device_login_with_provider(
     client: &Client,
     provider: crate::gfn::providers::GfnProvider,
 ) -> Result<DeviceCodeChallenge> {
-    let response = client
-        .post(DEVICE_AUTHORIZE_ENDPOINT)
-        .header("Accept", "application/json, text/plain, */*")
-        .header("Origin", "https://play.geforcenow.com")
-        .header("Referer", "https://play.geforcenow.com/")
-        .header("x-device-id", device_id())
-        .header("nv-client-id", CLIENT_ID)
-        .header("nv-client-streamer", "WEBRTC")
-        .header("nv-client-type", "BROWSER")
-        .header("nv-client-platform-name", "browser")
-        .header("nv-browser-type", "CHROME")
-        .header("nv-device-os", "STEAMOS")
-        .header("nv-device-type", "CONSOLE")
-        .header("nv-device-model", "STEAMDECK")
-        .header("nv-device-make", "VALVE")
-        .form(&[
-            ("client_id", CLIENT_ID),
-            ("scope", SCOPE),
-            ("device_id", &device_id()),
-            ("display_name", DISPLAY_NAME),
-            ("idp_id", &provider.idp_id),
-        ])
-        .send()
-        .await
-        .context("device authorization request failed")?;
-
-    let response = response
-        .error_for_status()
-        .context("device authorization request rejected")?;
+    // Retrying only mints a fresh code, so transient Wi-Fi/408/5xx failures get three more tries (#36, #37).
+    let device_id = device_id();
+    let mut attempt = 0u32;
+    let response = loop {
+        let result = client
+            .post(DEVICE_AUTHORIZE_ENDPOINT)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Origin", "https://play.geforcenow.com")
+            .header("Referer", "https://play.geforcenow.com/")
+            .header("x-device-id", device_id.as_str())
+            .header("nv-client-id", CLIENT_ID)
+            .header("nv-client-streamer", "WEBRTC")
+            .header("nv-client-type", "BROWSER")
+            .header("nv-client-platform-name", "browser")
+            .header("nv-browser-type", "CHROME")
+            .header("nv-device-os", "STEAMOS")
+            .header("nv-device-type", "CONSOLE")
+            .header("nv-device-model", "STEAMDECK")
+            .header("nv-device-make", "VALVE")
+            .form(&[
+                ("client_id", CLIENT_ID),
+                ("scope", SCOPE),
+                ("device_id", &device_id),
+                ("display_name", DISPLAY_NAME),
+                ("idp_id", &provider.idp_id),
+            ])
+            .send()
+            .await;
+        let temporary = match &result {
+            Ok(response) => is_temporary_status(Some(response.status().as_u16())),
+            Err(_) => true,
+        };
+        if !temporary || attempt >= 3 {
+            break result
+                .context("device authorization request failed")?
+                .error_for_status()
+                .context("device authorization request rejected")?;
+        }
+        attempt += 1;
+        eprintln!("Device authorization attempt {attempt} failed, retrying");
+        tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+    };
     let payload: DeviceAuthorizationResponse = response
         .json()
         .await
@@ -371,7 +387,9 @@ fn merge_refreshed(previous: &AuthTokens, response: TokenResponse) -> AuthTokens
         .is_some_and(|token| Some(token) != previous.client_token.as_ref());
     AuthTokens {
         access_token: response.access_token,
-        refresh_token: response.refresh_token.or_else(|| previous.refresh_token.clone()),
+        refresh_token: response
+            .refresh_token
+            .or_else(|| previous.refresh_token.clone()),
         id_token: response.id_token.or_else(|| previous.id_token.clone()),
         expires_at_unix: expires_at_unix(response.expires_in),
         // A rotated client token needs its own lifetime from /client_token, so mark it unknown (0)
@@ -383,7 +401,9 @@ fn merge_refreshed(previous: &AuthTokens, response: TokenResponse) -> AuthTokens
         } else {
             previous.client_token_expires_at_unix
         },
-        client_token: response.client_token.or_else(|| previous.client_token.clone()),
+        client_token: response
+            .client_token
+            .or_else(|| previous.client_token.clone()),
         membership_tier: previous.membership_tier.clone(),
         provider: previous.provider.clone(),
     }
@@ -463,7 +483,10 @@ async fn refresh_with_client_token(
     let response = post_token_form(
         client,
         &[
-            ("grant_type", "urn:ietf:params:oauth:grant-type:client_token"),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:client_token",
+            ),
             ("client_token", client_token),
             ("client_id", CLIENT_ID),
             ("sub", user_id),
@@ -702,8 +725,8 @@ pub async fn fetch_membership_tier(
         None
     };
 
-    let tier = find_tier(&payload)
-        .context("membershipTier field missing in subscription response")?;
+    let tier =
+        find_tier(&payload).context("membershipTier field missing in subscription response")?;
 
     Ok(tier)
 }
@@ -784,7 +807,10 @@ pub fn load_tokens() -> Option<AuthTokens> {
 }
 
 fn load_tokens_inner() -> Result<AuthTokens> {
-    let data = std::fs::read_to_string(TOKEN_STORE_PATH).context("no saved GFN login")?;
+    // A crash between removing the old file and renaming leaves only the synced temp copy.
+    let data = std::fs::read_to_string(TOKEN_STORE_PATH)
+        .or_else(|_| std::fs::read_to_string(format!("{TOKEN_STORE_PATH}.tmp")))
+        .context("no saved GFN login")?;
     let store: EncryptedTokenStore =
         serde_json::from_str(&data).context("failed to parse GFN token store")?;
     if store.version != TOKEN_STORE_VERSION {
@@ -809,6 +835,7 @@ fn load_tokens_inner() -> Result<AuthTokens> {
 
 pub fn clear_tokens() {
     let _ = std::fs::remove_file(TOKEN_STORE_PATH);
+    let _ = std::fs::remove_file(format!("{TOKEN_STORE_PATH}.tmp"));
     let _ = safe_memory_save(TOKEN_KEY_OFFSET, &[0u8; TOKEN_KEY_RECORD_SIZE]);
 }
 
@@ -855,9 +882,22 @@ fn ensure_token_store_dir() -> Result<()> {
     std::fs::create_dir_all(TOKEN_STORE_DIR).context("failed to create GFN token store directory")
 }
 
+// Write to a temp file, sync, then rename: a crash mid-save (#39) must never leave no token file.
 fn write_file_truncating(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
-    let _ = std::fs::remove_file(path);
-    std::fs::write(path, data).with_context(|| format!("failed to write {path}"))
+    use std::io::Write;
+    let tmp = format!("{path}.tmp");
+    let mut file =
+        std::fs::File::create(&tmp).with_context(|| format!("failed to create {tmp}"))?;
+    file.write_all(data.as_ref())
+        .and_then(|_| file.sync_all())
+        .with_context(|| format!("failed to write {tmp}"))?;
+    drop(file);
+    if std::fs::rename(&tmp, path).is_err() {
+        // Some Vita filesystems refuse rename over an existing file.
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {path}"))?;
+    }
+    Ok(())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -993,7 +1033,8 @@ mod tests {
     #[test]
     fn stored_tokens_without_a_client_token_still_load() {
         // Token stores written before the client-token fields existed must keep working.
-        let legacy = r#"{"access_token":"a","refresh_token":"r","id_token":"i","expires_at_unix":5}"#;
+        let legacy =
+            r#"{"access_token":"a","refresh_token":"r","id_token":"i","expires_at_unix":5}"#;
         let tokens: AuthTokens = serde_json::from_str(legacy).expect("legacy store should load");
         assert_eq!(tokens.client_token, None);
         assert_eq!(tokens.client_token_expires_at_unix, 0);

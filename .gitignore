@@ -5,3 +5,4 @@ reference/
 /.agents
 skills-lock.json
 .DS_Store
+/static/bubble/

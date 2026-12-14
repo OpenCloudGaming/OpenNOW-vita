@@ -139,21 +139,26 @@ impl VitaSurface {
         let (width, height) = (output.width, output.height);
         let force_iyuv = self.force_iyuv;
         let mut format = VideoPixelFormat::Bgr565;
-        let create_targets = |pixel_format: PixelFormatEnum| -> Result<[Texture; VIDEO_TEXTURE_COUNT]> {
-            let create_one = || {
-                self.canvas
-                    .create_texture_streaming(pixel_format, width, height)
-                    .map_err(anyhow::Error::msg)
-                    .with_context(|| format!("failed to create {pixel_format:?} video texture"))
+        let create_targets =
+            |pixel_format: PixelFormatEnum| -> Result<[Texture; VIDEO_TEXTURE_COUNT]> {
+                let create_one = || {
+                    self.canvas
+                        .create_texture_streaming(pixel_format, width, height)
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| format!("failed to create {pixel_format:?} video texture"))
+                };
+                Ok([create_one()?, create_one()?, create_one()?])
             };
-            Ok([create_one()?, create_one()?, create_one()?])
-        };
         let want_32_bit = crate::gfn::stream_prefs::color_depth()
             == crate::gfn::stream_prefs::ColorDepth::ThirtyTwoBit;
         // NV12 first: the decoder skips RGB conversion and the GPU does colour + scaling
         // (turbo-green-vita measured this as its biggest decode-throughput win)
         let nv12 = (!force_iyuv
-            && self.canvas.info().texture_formats.contains(&PixelFormatEnum::NV12))
+            && self
+                .canvas
+                .info()
+                .texture_formats
+                .contains(&PixelFormatEnum::NV12))
         .then(|| create_targets(PixelFormatEnum::NV12))
         .transpose()
         .unwrap_or_else(|error| {
@@ -167,6 +172,17 @@ impl VitaSurface {
                 );
             }
             format = VideoPixelFormat::Nv12;
+            let mut textures = textures;
+            // Initialize the luma and chroma planes before registering their addresses.
+            let luma = (width * height) as usize;
+            let mut neutral = vec![128u8; luma * 3 / 2];
+            neutral[..luma].fill(16);
+            for texture in &mut textures {
+                texture
+                    .update(None, &neutral, width as usize)
+                    .map_err(anyhow::Error::msg)
+                    .context("initialize NV12 texture")?;
+            }
             textures
         } else if force_iyuv {
             format = VideoPixelFormat::Iyuv;
@@ -219,7 +235,10 @@ impl VitaSurface {
         let mut targets = record_targets(&mut textures)?;
         if !force_iyuv
             && matches!(format, VideoPixelFormat::Iyuv | VideoPixelFormat::Nv12)
-            && targets.iter().any(|target| target.pitch != width)
+            && targets.iter().any(|target| {
+                target.pitch != width
+                    || target.capacity < width.saturating_mul(height).saturating_mul(3) / 2
+            })
         {
             eprintln!(
                 "{format:?} texture pitch {} != width {width}; using BGR565",
@@ -244,7 +263,15 @@ impl VitaSurface {
         if let Some(output) = self.direct_video_output.take() {
             output.clear_targets();
         }
-        self.video_textures = None;
+        // clear_targets() takes the same mutex held by the in-flight decoder guard.
+        // SDL's unsafe_textures feature requires explicit destruction while the canvas survives.
+        if let Some(textures) = self.video_textures.take() {
+            for texture in textures {
+                unsafe {
+                    texture.destroy();
+                }
+            }
+        }
         self.displayed_video_texture = None;
         self.video_width = 0;
         self.video_height = 0;
