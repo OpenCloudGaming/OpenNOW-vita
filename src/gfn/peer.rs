@@ -402,13 +402,13 @@ async fn run_peer(
         .with(
             NackGeneratorBuilder::new()
                 .with_size(512)
-                .with_interval(Duration::from_millis(100))
+                .with_interval(Duration::from_millis(20))
                 .build(),
         )
         .with(NackResponderBuilder::new().with_size(1024).build());
     let registry = configure_rtcp_reports(registry);
     log_stream!(
-        "RTC interceptors: NACK gen size=512 interval=100ms responder=1024 + RTCP reports; \
+        "RTC interceptors: NACK gen size=512 interval=20ms responder=1024 + RTCP reports; \
          NVST advertises enableRtpNack + queue 1024/512/25"
     );
     let mut setting_engine = SettingEngine::default();
@@ -622,6 +622,25 @@ async fn run_peer(
     let mut ingress = BytesMut::with_capacity(2048);
     const IDLE_TIMEOUT: Duration = Duration::from_secs(86400);
 
+    let send_remb = |pc: &mut rtc::peer_connection::RTCPeerConnection<_>,
+                     video_receiver_id: Option<RTCRtpReceiverId>,
+                     video_ssrc: Option<u32>,
+                     kbps: u32| {
+        if let (Some(receiver_id), Some(ssrc)) = (video_receiver_id, video_ssrc)
+            && let Some(mut receiver) = pc.rtp_receiver(receiver_id)
+        {
+            let remb = ReceiverEstimatedMaximumBitrate {
+                sender_ssrc: 0,
+                bitrate: kbps as f32 * 1000.0,
+                ssrcs: vec![ssrc],
+            };
+            if receiver.write_rtcp(vec![Box::new(remb)]).is_ok() {
+                log_stream!("sent REMB {kbps} kbps");
+            }
+        }
+    };
+    let mut adaptive_bitrate =
+        crate::gfn::rtp::AdaptiveBitrate::new(stream_settings.max_bitrate_mbps * 1000);
     let send_pli_if_needed = |pc: &mut rtc::peer_connection::RTCPeerConnection<_>,
                               last_pli_sent: &mut Option<Instant>,
                               pli_sent_count: &mut u64,
@@ -977,6 +996,13 @@ async fn run_peer(
                     .map(|ms| format!("{ms:.0}"))
                     .unwrap_or_else(|| "-".to_owned());
 
+                if frames > 0
+                    && let Some(kbps) = adaptive_bitrate.tick(loss_pct)
+                {
+                    log_stream!("adaptive bitrate: loss {loss_pct:.1}% -> {kbps} kbps");
+                    send_remb(&mut pc, video_receiver_id, video_ssrc, kbps);
+                }
+
                 if qfull >= QUEUE_FULL_RECOVERY_THRESHOLD {
                     send_pli_if_needed(
                         &mut pc,
@@ -1168,18 +1194,8 @@ async fn run_peer(
                         answer_sdp: saved_answer_sdp.clone(),
                         nvst_sdp,
                     });
-                    if let (Some(receiver_id), Some(ssrc)) = (video_receiver_id, video_ssrc)
-                        && let Some(mut receiver) = pc.rtp_receiver(receiver_id)
-                    {
-                        let remb = ReceiverEstimatedMaximumBitrate {
-                            sender_ssrc: 0,
-                            bitrate: kbps as f32 * 1000.0,
-                            ssrcs: vec![ssrc],
-                        };
-                        if receiver.write_rtcp(vec![Box::new(remb)]).is_ok() {
-                            log_stream!("sent REMB {kbps} kbps");
-                        }
-                    }
+                    adaptive_bitrate.set_ceiling(kbps);
+                    send_remb(&mut pc, video_receiver_id, video_ssrc, kbps);
                 }
                 PeerCommand::Close => {
                     let _ = pc.close();
