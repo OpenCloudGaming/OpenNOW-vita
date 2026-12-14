@@ -1796,6 +1796,12 @@ impl App {
         Ok(match (current_state, input) {
             (AppState::Login, InputCommand::Confirm) => self.start_login_state(),
             (AppState::WaitingForDeviceAuthorization { .. }, InputCommand::Back) => AppState::Login,
+            (AppState::StartingDeviceLogin(job), InputCommand::Back) => {
+                if let PollJob::Pending(handle) = job {
+                    handle.abort();
+                }
+                AppState::Login
+            }
             (
                 AppState::Catalog {
                     user,

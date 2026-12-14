@@ -95,35 +95,48 @@ pub async fn start_device_login_with_provider(
     client: &Client,
     provider: crate::gfn::providers::GfnProvider,
 ) -> Result<DeviceCodeChallenge> {
-    let response = client
-        .post(DEVICE_AUTHORIZE_ENDPOINT)
-        .header("Accept", "application/json, text/plain, */*")
-        .header("Origin", "https://play.geforcenow.com")
-        .header("Referer", "https://play.geforcenow.com/")
-        .header("x-device-id", device_id())
-        .header("nv-client-id", CLIENT_ID)
-        .header("nv-client-streamer", "WEBRTC")
-        .header("nv-client-type", "BROWSER")
-        .header("nv-client-platform-name", "browser")
-        .header("nv-browser-type", "CHROME")
-        .header("nv-device-os", "STEAMOS")
-        .header("nv-device-type", "CONSOLE")
-        .header("nv-device-model", "STEAMDECK")
-        .header("nv-device-make", "VALVE")
-        .form(&[
-            ("client_id", CLIENT_ID),
-            ("scope", SCOPE),
-            ("device_id", &device_id()),
-            ("display_name", DISPLAY_NAME),
-            ("idp_id", &provider.idp_id),
-        ])
-        .send()
-        .await
-        .context("device authorization request failed")?;
-
-    let response = response
-        .error_for_status()
-        .context("device authorization request rejected")?;
+    // Retrying only mints a fresh code, so transient Wi-Fi/408/5xx failures get three more tries (#36, #37).
+    let device_id = device_id();
+    let mut attempt = 0u32;
+    let response = loop {
+        let result = client
+            .post(DEVICE_AUTHORIZE_ENDPOINT)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Origin", "https://play.geforcenow.com")
+            .header("Referer", "https://play.geforcenow.com/")
+            .header("x-device-id", device_id.as_str())
+            .header("nv-client-id", CLIENT_ID)
+            .header("nv-client-streamer", "WEBRTC")
+            .header("nv-client-type", "BROWSER")
+            .header("nv-client-platform-name", "browser")
+            .header("nv-browser-type", "CHROME")
+            .header("nv-device-os", "STEAMOS")
+            .header("nv-device-type", "CONSOLE")
+            .header("nv-device-model", "STEAMDECK")
+            .header("nv-device-make", "VALVE")
+            .form(&[
+                ("client_id", CLIENT_ID),
+                ("scope", SCOPE),
+                ("device_id", &device_id),
+                ("display_name", DISPLAY_NAME),
+                ("idp_id", &provider.idp_id),
+            ])
+            .send()
+            .await;
+        let temporary = match &result {
+            Ok(response) => is_temporary_status(Some(response.status().as_u16())),
+            Err(_) => true,
+        };
+        if !temporary || attempt >= 3 {
+            break result
+                .context("device authorization request failed")?
+                .error_for_status()
+                .context("device authorization request rejected")?;
+        }
+        attempt += 1;
+        eprintln!("Device authorization attempt {attempt} failed, retrying");
+        tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+    };
     let payload: DeviceAuthorizationResponse = response
         .json()
         .await
