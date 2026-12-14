@@ -6,8 +6,8 @@ use anyhow::Result;
 
 #[cfg(target_os = "vita")]
 mod vita {
-    use super::super::memory::{CdramBlock, release_reserved_decoder_cdram};
     use super::super::AU_PTS_STEP;
+    use super::super::memory::{CdramBlock, release_reserved_decoder_cdram};
     use super::{DecoderConfig, VideoPixelFormat, VideoTextureTarget};
     use anyhow::{Context, Result, bail};
     use std::os::raw::c_void;
@@ -199,17 +199,23 @@ mod vita {
             if config_ret < 0 {
                 bail!("sceVideodecSetConfigInternal failed: {config_ret:#x}");
             }
-            let mode_ret =
-                unsafe { sceAvcdecSetDecodeMode(SCE_VIDEODEC_TYPE_HW_AVCDEC, AVCDEC_MODE_EXTENDED) };
+            let mode_ret = unsafe {
+                sceAvcdecSetDecodeMode(SCE_VIDEODEC_TYPE_HW_AVCDEC, AVCDEC_MODE_EXTENDED)
+            };
             if mode_ret < 0 {
                 bail!("sceAvcdecSetDecodeMode failed: {mode_ret:#x}");
             }
             // shrinks the decoder's reorder queue so pictures come out without buffering several AUs
             let low_delay_ret = unsafe {
-                sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, AVCDEC_DELAY_MODE_LOW)
+                sceAvcdecSetLowDelayModeNongameapp(
+                    SCE_VIDEODEC_TYPE_HW_AVCDEC,
+                    AVCDEC_DELAY_MODE_LOW,
+                )
             };
             if low_delay_ret < 0 {
-                eprintln!("sceAvcdecSetLowDelayModeNongameapp failed: {low_delay_ret:#x}; continuing");
+                eprintln!(
+                    "sceAvcdecSetLowDelayModeNongameapp failed: {low_delay_ret:#x}; continuing"
+                );
             }
 
             let mut codec_size = 0;
@@ -353,8 +359,7 @@ mod vita {
     impl HwVideoDecoder {
         pub fn new(config: DecoderConfig) -> Result<Self> {
             unsafe {
-                let library =
-                    AvcdecLibrary::initialize(config.decode_width, config.decode_height)?;
+                let library = AvcdecLibrary::initialize(config.decode_width, config.decode_height)?;
                 let uses_internal = library.uses_internal();
 
                 let mut query = SceAvcdecQueryDecoderInfo {
@@ -424,7 +429,11 @@ mod vita {
                         &mut query,
                     )
                 } else {
-                    sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &mut decoder_control, &query)
+                    sceAvcdecCreateDecoder(
+                        SCE_VIDEODEC_TYPE_HW_AVCDEC,
+                        &mut decoder_control,
+                        &query,
+                    )
                 };
                 if ret < 0 {
                     bail!(
