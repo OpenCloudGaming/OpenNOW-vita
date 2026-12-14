@@ -320,12 +320,30 @@ mod vita {
         }
     }
 
+    /// Zeroed tail after each AU so the hardware bitstream reader never runs past our buffer.
+    const AU_PAD_BYTES: usize = 64;
+    /// Turn off if empty-AU pulls misbehave on some firmware.
+    const ENABLE_EMPTY_AU_PULL: bool = true;
+
+    fn padded(access_unit: &[u8], mut buf: Vec<u8>) -> Vec<u8> {
+        buf.clear();
+        buf.reserve(access_unit.len() + AU_PAD_BYTES);
+        buf.extend_from_slice(access_unit);
+        buf.resize(access_unit.len() + AU_PAD_BYTES, 0);
+        buf
+    }
+
     pub struct HwVideoDecoder {
         decoder: AvcdecDecoder,
         _frame_memory: CdramBlock,
         _library: AvcdecLibrary,
         uses_internal: bool,
-        pending_public_au: Option<Vec<u8>>,
+        /// Padded copy of the pending AU and its real length (public backend).
+        pending_public_au: Option<(Vec<u8>, usize)>,
+        /// Reusable AU copy with AU_PAD_BYTES zeroed tail (internal backend).
+        pad_buf: Vec<u8>,
+        /// The public backend has returned a picture, so an empty-AU pull can find one buffered.
+        ever_output: bool,
         width: u32,
         height: u32,
         decoder_timeout: i32,
@@ -427,6 +445,8 @@ mod vita {
                     _library: library,
                     uses_internal,
                     pending_public_au: None,
+                    pad_buf: Vec::new(),
+                    ever_output: false,
                     width: config.output_width,
                     height: config.output_height,
                     decoder_timeout: 0,
@@ -442,9 +462,10 @@ mod vita {
         pub fn submit_access_unit(&mut self, access_unit: &[u8]) -> Result<()> {
             self.next_au_seq = self.next_au_seq.saturating_add(1);
             if !self.uses_internal {
-                self.pending_public_au = Some(access_unit.to_vec());
+                self.pending_public_au = Some((padded(access_unit, Vec::new()), access_unit.len()));
                 return Ok(());
             }
+            self.pad_buf = padded(access_unit, std::mem::take(&mut self.pad_buf));
 
             unsafe {
                 let input_pts = self.next_au_seq.saturating_mul(AU_PTS_STEP);
@@ -458,7 +479,7 @@ mod vita {
                         lower: input_pts as u32,
                     },
                     es: SceAvcdecBuf {
-                        pBuf: access_unit.as_ptr() as *mut c_void,
+                        pBuf: self.pad_buf.as_ptr() as *mut c_void,
                         size: access_unit.len() as u32,
                     },
                 };
@@ -642,7 +663,7 @@ mod vita {
             direct_target: VideoTextureTarget,
             format: VideoPixelFormat,
         ) -> Result<Option<u64>> {
-            let Some(access_unit) = self.pending_public_au.take() else {
+            let Some((access_unit, access_unit_len)) = self.pending_public_au.take() else {
                 return Ok(None);
             };
             let input_pts = self.next_au_seq.saturating_mul(AU_PTS_STEP);
@@ -669,7 +690,7 @@ mod vita {
                     },
                     es: SceAvcdecBuf {
                         pBuf: access_unit.as_ptr() as *mut c_void,
-                        size: access_unit.len() as u32,
+                        size: access_unit_len as u32,
                     },
                 };
 
@@ -677,11 +698,46 @@ mod vita {
                 if ret < 0 {
                     bail!("sceAvcdecDecode failed: {ret:#x}");
                 }
-                if array_picture.numOfOutput == 0 {
+                if array_picture.numOfOutput > 0 {
+                    self.ever_output = true;
+                    return Ok(Some(input_pts));
+                }
+                if !ENABLE_EMPTY_AU_PULL || !self.ever_output {
                     return Ok(None);
                 }
 
-                Ok(Some(input_pts))
+                // Empty-AU pull (green-vita B410): the decoder held this picture back, so ask
+                // for it now instead of waiting for the next AU, one frame (~16 ms) later.
+                let mut picture = self.build_picture(pixel_type, output_pitch, output_ptr, format);
+                picture.info.pts = SceVideodecTimeStamp {
+                    upper: u32::MAX,
+                    lower: u32::MAX,
+                };
+                let mut picture_ptr: *mut SceAvcdecPicture = &mut picture;
+                let mut array_picture = SceAvcdecArrayPicture {
+                    numOfOutput: 0,
+                    numOfElm: 1,
+                    pPicture: &mut picture_ptr,
+                };
+                let empty = SceAvcdecAu {
+                    es: SceAvcdecBuf {
+                        pBuf: std::ptr::null_mut(),
+                        size: 0,
+                    },
+                    ..au
+                };
+                let ret = sceAvcdecDecode(&self.decoder.ctrl, &empty, &mut array_picture);
+                let returned_pts =
+                    ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
+                if ret < 0
+                    || array_picture.numOfOutput != 1
+                    || returned_pts == u64::MAX
+                    || returned_pts > input_pts
+                {
+                    // A failed pull is harmless: the picture still comes out with the next AU.
+                    return Ok(None);
+                }
+                Ok(Some(returned_pts))
             }
         }
     }
