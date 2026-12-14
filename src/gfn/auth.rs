@@ -784,7 +784,10 @@ pub fn load_tokens() -> Option<AuthTokens> {
 }
 
 fn load_tokens_inner() -> Result<AuthTokens> {
-    let data = std::fs::read_to_string(TOKEN_STORE_PATH).context("no saved GFN login")?;
+    // A crash between removing the old file and renaming leaves only the synced temp copy.
+    let data = std::fs::read_to_string(TOKEN_STORE_PATH)
+        .or_else(|_| std::fs::read_to_string(format!("{TOKEN_STORE_PATH}.tmp")))
+        .context("no saved GFN login")?;
     let store: EncryptedTokenStore =
         serde_json::from_str(&data).context("failed to parse GFN token store")?;
     if store.version != TOKEN_STORE_VERSION {
@@ -809,6 +812,7 @@ fn load_tokens_inner() -> Result<AuthTokens> {
 
 pub fn clear_tokens() {
     let _ = std::fs::remove_file(TOKEN_STORE_PATH);
+    let _ = std::fs::remove_file(format!("{TOKEN_STORE_PATH}.tmp"));
     let _ = safe_memory_save(TOKEN_KEY_OFFSET, &[0u8; TOKEN_KEY_RECORD_SIZE]);
 }
 
@@ -855,9 +859,22 @@ fn ensure_token_store_dir() -> Result<()> {
     std::fs::create_dir_all(TOKEN_STORE_DIR).context("failed to create GFN token store directory")
 }
 
+// Write to a temp file, sync, then rename: a crash mid-save (#39) must never leave no token file.
 fn write_file_truncating(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
-    let _ = std::fs::remove_file(path);
-    std::fs::write(path, data).with_context(|| format!("failed to write {path}"))
+    use std::io::Write;
+    let tmp = format!("{path}.tmp");
+    let mut file =
+        std::fs::File::create(&tmp).with_context(|| format!("failed to create {tmp}"))?;
+    file.write_all(data.as_ref())
+        .and_then(|_| file.sync_all())
+        .with_context(|| format!("failed to write {tmp}"))?;
+    drop(file);
+    if std::fs::rename(&tmp, path).is_err() {
+        // Some Vita filesystems refuse rename over an existing file.
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {path}"))?;
+    }
+    Ok(())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
