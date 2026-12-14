@@ -102,6 +102,11 @@ pub enum AppCommand {
     FocusServerPicker(usize),
     LaunchOnServer(String),
     LoadQueueStats,
+    /// Builds (or updates) the LiveArea bubble for this app id.
+    CreateBubble(String),
+    /// "Update" in the bubble dialog when the bubble already exists.
+    BubbleProceed,
+    CloseBubbleModal,
 }
 
 impl From<InputCommand> for AppCommand {

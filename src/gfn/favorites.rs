@@ -44,6 +44,7 @@ impl FavoriteGame {
             app_id: self.app_id.clone(),
             title: self.title.clone(),
             cover_url: self.cover_url.clone(),
+            art_url: None,
             store: self.store.clone(),
             last_played: None,
             search_key: self.title.to_lowercase(),

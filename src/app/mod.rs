@@ -400,6 +400,18 @@ pub enum AppState {
 /// Rolling window length for the streaming stats FPS sparkline.
 const FPS_HISTORY_LEN: usize = 60;
 
+/// What the LiveArea bubble dialog is showing.
+pub(crate) enum BubbleModal {
+    /// Asking the system whether this game already has a bubble.
+    Checking,
+    /// It does; offer to update it.
+    Exists,
+    /// Building; the counter holds the current `crate::bubble::STEP_*`.
+    Working(std::sync::Arc<std::sync::atomic::AtomicU8>),
+    Done { updated: bool },
+    Failed(String),
+}
+
 pub struct App {
     pub(crate) state: AppState,
     /// Used both for GFN REST/GraphQL calls (from the async `AppState` tasks below) and - via
@@ -493,6 +505,21 @@ pub struct App {
     pub(crate) server_picker_focus: usize,
     pub(crate) queue_stats: crate::gfn::queue_stats::QueueMap,
     queue_job: Option<PollJob<crate::gfn::queue_stats::QueueMap>>,
+    /// LiveArea bubble dialog, open while a bubble is checked, built or reported.
+    pub(crate) bubble_modal: Option<BubbleModal>,
+    /// The game the open bubble dialog is about.
+    bubble_request: Option<crate::bubble::BubbleRequest>,
+    /// "Is this bubble already installed?" check.
+    bubble_check_job: Option<PollJob<bool>>,
+    /// LiveArea bubble being built; resolves to its title id.
+    bubble_job: Option<PollJob<String>>,
+    /// The running build replaces a bubble that already existed.
+    bubble_updating: bool,
+    /// Game a bubble asked us to start, waiting for the catalog to be up.
+    pending_launch: Option<String>,
+    /// Last `param=` seen, so a resume with the same param does not relaunch the game.
+    last_launch_param: Option<String>,
+    launch_param_checked_at: Option<Instant>,
     regions_measured_for_picker: bool,
     pub(crate) battery: Option<crate::power::BatteryStatus>,
     battery_checked_at: Option<Instant>,
@@ -558,6 +585,36 @@ impl App {
     }
 
     /// Whether another catalog page is on its way, so the UI can say the list is still growing.
+    pub(crate) fn bubble_busy(&self) -> bool {
+        self.bubble_modal.is_some()
+    }
+
+    /// Starts building the bubble the dialog is about and switches it to the progress view.
+    fn start_bubble_create(&mut self, updating: bool) {
+        let Some(request) = self.bubble_request.clone() else {
+            self.bubble_modal = None;
+            return;
+        };
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        self.bubble_modal = Some(BubbleModal::Working(progress.clone()));
+        self.bubble_updating = updating;
+        let client = self.http_client.clone();
+        self.bubble_job = Some(PollJob::Pending(tokio::spawn(async move {
+            crate::bubble::create(&client, request, progress).await
+        })));
+    }
+
+    /// The dialog can be dismissed whenever nothing is running in it.
+    fn close_bubble_modal(&mut self) {
+        if !matches!(
+            self.bubble_modal,
+            Some(BubbleModal::Checking | BubbleModal::Working(_))
+        ) {
+            self.bubble_modal = None;
+            self.bubble_request = None;
+        }
+    }
+
     pub(crate) fn is_loading_more_catalog(&self) -> bool {
         self.paging.job.is_some()
     }
@@ -631,6 +688,14 @@ impl App {
             server_picker_focus: 0,
             queue_stats: Default::default(),
             queue_job: None,
+            bubble_modal: None,
+            bubble_request: None,
+            bubble_check_job: None,
+            bubble_job: None,
+            bubble_updating: false,
+            pending_launch: crate::bubble::launch_param(),
+            last_launch_param: crate::bubble::launch_param(),
+            launch_param_checked_at: None,
             regions_measured_for_picker: false,
             battery: None,
             battery_checked_at: None,
@@ -761,6 +826,36 @@ impl App {
             AppCommand::LaunchOnServer(zone_base_url) => {
                 self.server_picker_open = false;
                 self.start_launch(current_state, zone_base_url, bearer_token, http_client)
+            }
+            AppCommand::CreateBubble(app_id) => {
+                let game = match &current_state {
+                    AppState::Catalog { games, .. } => games.iter().find(|g| g.app_id == app_id),
+                    _ => None,
+                };
+                if let (None, Some(game)) = (&self.bubble_modal, game) {
+                    self.bubble_request = Some(crate::bubble::BubbleRequest {
+                        app_id: game.app_id.clone(),
+                        title: game.title.clone(),
+                        cover_url: game.cover_url.clone(),
+                        art_url: game.art_url.clone(),
+                    });
+                    self.bubble_modal = Some(BubbleModal::Checking);
+                    let app_id = game.app_id.clone();
+                    self.bubble_check_job = Some(PollJob::Pending(tokio::spawn(
+                        crate::bubble::installed(app_id),
+                    )));
+                }
+                current_state
+            }
+            AppCommand::BubbleProceed => {
+                if matches!(self.bubble_modal, Some(BubbleModal::Exists)) {
+                    self.start_bubble_create(true);
+                }
+                current_state
+            }
+            AppCommand::CloseBubbleModal => {
+                self.close_bubble_modal();
+                current_state
             }
             AppCommand::LoadQueueStats => {
                 if self.queue_job.is_none() {
@@ -1416,6 +1511,88 @@ impl App {
         })));
     }
 
+    async fn advance_bubble_job(&mut self) {
+        if let Some(PollJob::Pending(handle)) = self.bubble_check_job.take() {
+            match poll_job(handle).await {
+                PollJob::Pending(handle) => self.bubble_check_job = Some(PollJob::Pending(handle)),
+                PollJob::Done(Ok(true)) => self.bubble_modal = Some(BubbleModal::Exists),
+                PollJob::Done(Ok(false)) => self.start_bubble_create(false),
+                // Not knowing is no reason to refuse: install, the promoter replaces it anyway.
+                PollJob::Done(Err(error)) => {
+                    crate::log_warn!("Could not check for an existing bubble: {error:#}");
+                    self.start_bubble_create(false);
+                }
+            }
+        }
+        let Some(PollJob::Pending(handle)) = self.bubble_job.take() else {
+            return;
+        };
+        match poll_job(handle).await {
+            PollJob::Pending(handle) => self.bubble_job = Some(PollJob::Pending(handle)),
+            PollJob::Done(Ok(title_id)) => {
+                crate::log_info!("LiveArea bubble {title_id} installed");
+                self.bubble_modal = Some(BubbleModal::Done {
+                    updated: self.bubble_updating,
+                });
+            }
+            PollJob::Done(Err(error)) => {
+                crate::log_warn!("LiveArea bubble failed: {error:#}");
+                self.bubble_modal = Some(BubbleModal::Failed(format!("{error:#}")));
+            }
+        }
+    }
+
+    /// Picks up a bubble's `param=` (at start, or when a bubble resumes us) and, once the catalog
+    /// is loaded, selects that game and presses Play for it.
+    async fn apply_pending_launch(&mut self) -> Result<()> {
+        if self
+            .launch_param_checked_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.launch_param_checked_at = Some(Instant::now());
+            let param = crate::bubble::launch_param();
+            if param.is_some() && param != self.last_launch_param {
+                self.pending_launch = param.clone();
+                self.last_launch_param = param;
+            }
+        }
+        let Some(app_id) = self.pending_launch.clone() else {
+            return Ok(());
+        };
+        let AppState::Catalog {
+            games,
+            filtered_indices,
+            ..
+        } = &self.state
+        else {
+            return Ok(());
+        };
+        if games.is_empty() {
+            return Ok(());
+        }
+        let row = filtered_indices
+            .iter()
+            .position(|&index| games.get(index).is_some_and(|g| g.app_id == app_id));
+        match row {
+            Some(row) => {
+                self.pending_launch = None;
+                crate::log_info!("Launching {app_id} from a LiveArea bubble");
+                self.handle_command(AppCommand::SelectGame(row)).await?;
+                self.handle_command(AppCommand::Input(crate::input::InputCommand::Confirm))
+                    .await?;
+            }
+            // shortcut: a game hidden by the active search/filter or not paged in yet is
+            // reported missing once paging settles; clearing the filter first would fix it.
+            None if !self.is_loading_more_catalog() => {
+                self.pending_launch = None;
+                crate::log_warn!("LiveArea bubble game {app_id} is not in the catalog list");
+                self.status_note = Some(self.tr("bubble-game-missing"));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     async fn advance_queue_job(&mut self) {
         let Some(PollJob::Pending(handle)) = self.queue_job.take() else {
             return;
@@ -1741,6 +1918,17 @@ impl App {
     ) -> Result<AppState> {
         if self.settings_open {
             self.handle_settings_input(input).await?;
+            return Ok(current_state);
+        }
+        if let Some(modal) = &self.bubble_modal {
+            match (modal, input) {
+                (BubbleModal::Exists, InputCommand::Confirm) => self.start_bubble_create(true),
+                (
+                    BubbleModal::Exists | BubbleModal::Done { .. } | BubbleModal::Failed(_),
+                    InputCommand::Confirm | InputCommand::Back,
+                ) => self.close_bubble_modal(),
+                _ => {}
+            }
             return Ok(current_state);
         }
         if self.server_picker_open {
@@ -2566,6 +2754,8 @@ impl App {
         self.advance_catalog_paging().await;
         self.advance_region_job().await;
         self.advance_queue_job().await;
+        self.advance_bubble_job().await;
+        self.apply_pending_launch().await?;
         self.measure_regions_for_picker();
         self.publish_active_game();
         let state = std::mem::replace(&mut self.state, AppState::Login);
@@ -3266,6 +3456,7 @@ mod catalog_order_tests {
             app_id: app_id.to_owned(),
             title: title.to_owned(),
             cover_url: None,
+            art_url: None,
             store: None,
             last_played: played.then(|| "2026-07-30T00:00:00Z".to_owned()),
             search_key: title.to_lowercase(),

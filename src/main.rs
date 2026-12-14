@@ -4,6 +4,7 @@ mod i18n;
 mod locale;
 mod power;
 mod app;
+mod bubble;
 mod gfn;
 mod input;
 mod jobs;

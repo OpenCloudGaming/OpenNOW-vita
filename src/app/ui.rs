@@ -1,4 +1,4 @@
-use super::{App, AppState, CatalogFilter, CatalogSort};
+use super::{App, AppState, BubbleModal, CatalogFilter, CatalogSort};
 use crate::gfn::auth::GfnUser;
 use crate::gfn::catalog::GameSummary;
 use crate::gfn::covers::{CoverSize, CoverSnapshot, CoverStore};
@@ -692,6 +692,8 @@ struct CatalogView<'a> {
     /// Starred app ids. Held by the app rather than re-read here, because this is rebuilt on every
     /// repaint and the list lives on the memory card.
     favorites: &'a std::collections::BTreeSet<String>,
+    /// A LiveArea bubble is being built, so its button shows progress instead.
+    bubble_busy: bool,
     regions: RegionsView<'a>,
     settings: SettingsView,
 }
@@ -787,6 +789,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                     filter: app.catalog_filter,
                     total_count: app.catalog_total_count(),
                     favorites: &app.favorites,
+                    bubble_busy: app.bubble_busy(),
                     regions: RegionsView::from_app(app),
                     settings: SettingsView::from_app(app),
                     loading_more: app.is_loading_more_catalog(),
@@ -797,6 +800,14 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                     ctx,
                     &i18n,
                     app,
+                    selected_game(games, filtered_indices, *selected),
+                ));
+            }
+            if let Some(modal) = &app.bubble_modal {
+                commands.extend(bubble_modal(
+                    ctx,
+                    &i18n,
+                    modal,
                     selected_game(games, filtered_indices, *selected),
                 ));
             }
@@ -839,6 +850,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 total_count: app.catalog_total_count(),
                 loading_more: app.is_loading_more_catalog(),
                 favorites: &app.favorites,
+                bubble_busy: app.bubble_busy(),
                 regions: RegionsView::from_app(app),
                 settings: SettingsView::from_app(app),
             };
@@ -881,6 +893,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 total_count: app.catalog_total_count(),
                 loading_more: app.is_loading_more_catalog(),
                 favorites: &app.favorites,
+                bubble_busy: app.bubble_busy(),
                 regions: RegionsView::from_app(app),
                 settings: SettingsView::from_app(app),
             };
@@ -927,6 +940,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 total_count: app.catalog_total_count(),
                 loading_more: app.is_loading_more_catalog(),
                 favorites: &app.favorites,
+                bubble_busy: app.bubble_busy(),
                 regions: RegionsView::from_app(app),
                 settings: SettingsView::from_app(app),
             };
@@ -2022,6 +2036,147 @@ fn format_wait(seconds: u64) -> String {
     }
 }
 
+/// The LiveArea bubble dialog: checking, "already created", step-by-step progress, result.
+fn bubble_modal(
+    ctx: &egui::Context,
+    i18n: &I18n,
+    modal: &BubbleModal,
+    game: Option<&GameSummary>,
+) -> Vec<AppCommand> {
+    let mut commands = Vec::new();
+    egui::Modal::new(egui::Id::new("bubble_modal"))
+        .backdrop_color(egui::Color32::from_black_alpha(190))
+        .frame(
+            egui::Frame::default()
+                .fill(BG_PANEL)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(16, 14)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(egui::RichText::new(i18n.text("bubble-modal-title").as_ref()).size(15.0));
+            if let Some(game) = game {
+                ui.label(egui::RichText::new(&game.title).size(11.0).color(TEXT_DIM));
+            }
+            ui.separator();
+            ui.add_space(6.0);
+
+            let dim = |ui: &mut egui::Ui, key: &'static str| {
+                ui.label(egui::RichText::new(i18n.text(key).as_ref()).size(12.0).color(TEXT_DIM));
+            };
+            // (label, confirm command) for the bottom button row; Close is always offered when idle.
+            let mut primary: Option<(&'static str, AppCommand)> = None;
+            let mut closable = true;
+            match modal {
+                BubbleModal::Checking => {
+                    closable = false;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                        dim(ui, "bubble-checking");
+                    });
+                }
+                BubbleModal::Exists => {
+                    ui.label(
+                        egui::RichText::new(i18n.text("bubble-exists").as_ref())
+                            .size(13.0)
+                            .color(egui::Color32::WHITE),
+                    );
+                    dim(ui, "bubble-exists-hint");
+                    primary = Some(("bubble-update", AppCommand::BubbleProceed));
+                }
+                BubbleModal::Working(progress) => {
+                    closable = false;
+                    let current = progress.load(std::sync::atomic::Ordering::Relaxed);
+                    for (step, key) in [
+                        (crate::bubble::STEP_DOWNLOAD, "bubble-step-download"),
+                        (crate::bubble::STEP_IMAGES, "bubble-step-images"),
+                        (crate::bubble::STEP_INSTALL, "bubble-step-install"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(22.0);
+                            if step < current {
+                                ui.label(egui::RichText::new("✔").size(13.0).color(ACCENT));
+                            } else if step == current {
+                                ui.add(egui::Spinner::new().size(13.0).color(ACCENT));
+                            } else {
+                                ui.label(egui::RichText::new("•").size(13.0).color(TEXT_DIM));
+                            }
+                            let color = if step <= current { egui::Color32::WHITE } else { TEXT_DIM };
+                            ui.label(egui::RichText::new(i18n.text(key).as_ref()).size(12.0).color(color));
+                        });
+                    }
+                    ui.add_space(4.0);
+                    dim(ui, "bubble-keep-open");
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                BubbleModal::Done { updated } => {
+                    ui.label(
+                        egui::RichText::new(
+                            i18n.text(if *updated { "bubble-updated" } else { "bubble-done" }).as_ref(),
+                        )
+                        .size(13.0)
+                        .color(ACCENT),
+                    );
+                    dim(ui, "bubble-done-hint");
+                }
+                BubbleModal::Failed(error) => {
+                    ui.label(
+                        egui::RichText::new(i18n.text("bubble-failed").as_ref())
+                            .size(13.0)
+                            .color(DANGER),
+                    );
+                    ui.label(egui::RichText::new(error).size(10.0).monospace().color(TEXT_DIM));
+                }
+            }
+
+            if closable {
+                ui.add_space(10.0);
+                let has_primary = primary.is_some();
+                ui.horizontal(|ui| {
+                    if let Some((label, command)) = primary {
+                        if modal_button(ui, i18n.text(label).as_ref(), PsButton::Cross, true) {
+                            commands.push(command);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    let (close_key, glyph) = if has_primary {
+                        ("bubble-close", PsButton::Circle)
+                    } else {
+                        ("bubble-ok", PsButton::Cross)
+                    };
+                    if modal_button(ui, i18n.text(close_key).as_ref(), glyph, false) {
+                        commands.push(AppCommand::CloseBubbleModal);
+                    }
+                });
+            }
+        });
+    commands
+}
+
+/// A dialog button labelled with the pad button that also triggers it.
+fn modal_button(ui: &mut egui::Ui, label: &str, glyph: PsButton, primary: bool) -> bool {
+    let text = egui::RichText::new(label).size(12.0).color(if primary {
+        egui::Color32::from_rgb(0x10, 0x1a, 0x00)
+    } else {
+        egui::Color32::WHITE
+    });
+    let button = match ps_button(ui.ctx(), glyph) {
+        Some(tex) => egui::Button::image_and_text(
+            egui::Image::new(&*tex).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+            text,
+        ),
+        None => egui::Button::new(text),
+    };
+    ui.add(
+        button
+            .fill(if primary { ACCENT } else { BG_RAISED })
+            .corner_radius(6.0)
+            .min_size(egui::vec2(96.0, 28.0)),
+    )
+    .clicked()
+}
+
 fn server_picker_modal(
     ctx: &egui::Context,
     i18n: &I18n,
@@ -3039,6 +3194,19 @@ fn detail_panel(
                         .color(TEXT_DIM),
                 );
             });
+
+            ui.add_space(8.0);
+            let label = if view.bubble_busy {
+                i18n.text("bubble-creating")
+            } else {
+                i18n.text("bubble-create")
+            };
+            let button = egui::Button::new(egui::RichText::new(label.as_ref()).size(12.0))
+                .fill(BG_RAISED)
+                .corner_radius(6.0);
+            if ui.add_enabled(!view.bubble_busy, button).clicked() {
+                commands.push(AppCommand::CreateBubble(game.app_id.clone()));
+            }
         });
     });
 

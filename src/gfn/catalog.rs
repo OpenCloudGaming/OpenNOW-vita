@@ -23,6 +23,8 @@ pub struct GameSummary {
     pub title: String,
     /// Best-effort poster-style cover URL (portrait box art).
     pub cover_url: Option<String>,
+    /// Wide art (KEY_ART > KEY_IMAGE > box art), unsized, for the LiveArea bubble background.
+    pub art_url: Option<String>,
     /// Storefront the launchable variant belongs to (`"STEAM"`, `"EPIC"`, `"EA_APP"`, ...),
     /// straight from GFN's `variant.appStore` - mirrors OpenNOW's `appToVariants` (`games.ts`).
     pub store: Option<String>,
@@ -197,6 +199,15 @@ impl CatalogAppImages {
             .or_else(|| self.key_image.first())
             .or_else(|| self.key_art.first())
             .map(|url| optimize_image(url))
+    }
+
+    /// Widest art first, for backgrounds: KEY_ART > KEY_IMAGE > GAME_BOX_ART.
+    fn wide_url(&self) -> Option<String> {
+        self.key_art
+            .first()
+            .or_else(|| self.key_image.first())
+            .or_else(|| self.game_box_art.first())
+            .map(str::to_owned)
     }
 }
 
@@ -391,6 +402,7 @@ fn to_game_summary(item: CatalogAppItem) -> GameSummary {
 
     GameSummary {
         cover_url: item.images.as_ref().and_then(|images| images.poster_url()),
+        art_url: item.images.as_ref().and_then(|images| images.wide_url()),
         app_id: numeric_app_id,
         search_key: item.title.to_lowercase(),
         title: item.title,
